@@ -1,0 +1,6 @@
+.env
+*.key
+assets/
+data/
+node_modules/
+*.onnx

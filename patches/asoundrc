@@ -1,0 +1,15 @@
+pcm.whisplay_in {
+    type plug
+    slave.pcm {
+        type dsnoop
+        ipc_key 2048
+        slave {
+            pcm "hw:whisplaysound,0"
+            channels 2
+            rate 48000
+            format S16_LE
+            period_size 1024
+            buffer_size 8192
+        }
+    }
+}
