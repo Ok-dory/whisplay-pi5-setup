@@ -1,0 +1,14 @@
+[Unit]
+Description=Coral Edge TPU Vision Service
+After=network.target chatbot.service
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi
+ExecStart=/home/pi/coral-env/bin/python3 /home/pi/coral_vision.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
