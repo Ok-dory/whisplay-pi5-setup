@@ -2177,6 +2177,96 @@ Pi 5가 아이들에서 4~5W를 쓰는 것을 감안하면 정직한 수치입�
 
 ---
 
+## 10단계. 웹 검색 붙이기
+
+챗봇에 **이미 구현돼 있습니다.** 새로 만들 필요가 없고, 구조만 알면 설정 몇 줄로 끝납니다.
+
+### 10-1. 검색 도구는 세 개, 층이 다릅니다
+
+`dist/config/web-search.js`를 보면 등록 조건이 두 단계로 나뉩니다.
+
+```js
+const webSearchEnabled = process.env.WEB_SEARCH_ENABLED !== "false";   // 기본 true
+const legacyWebSearchEnabled =
+      process.env.WEB_SEARCH_LEGACY_ENABLED === "true" ||
+      isConfiguredValue(tavilyApiKey) || isConfiguredValue(serpApiKey) || ...
+```
+
+| 도구 | 검색 엔진 | 등록 조건 | 용도 |
+|---|---|---|---|
+| `fetch_webpage` | (직접 HTML) | 기본 활성 | 사용자가 URL을 지정했을 때만 |
+| `web_search` | **DuckDuckGo** | 기본 활성 | 폴백 — 키가 필요 없음 |
+| `webSearch` | Tavily / SerpAPI / Bing / Google | **키가 있을 때만** | 기본 검색 — 결과가 정제돼 있음 |
+
+> **키 없이도 이미 검색이 됩니다.** `web_search`가 DuckDuckGo를 쓰기 때문입니다. 로그에서 `[WebSearch] DuckDuckGo returned 5 result(s)`로 확인됩니다. 다만 비공식 경로라 언제 막힐지 모르고, 결과가 LLM용으로 정제돼 있지 않습니다.
+
+### 10-2. Tavily 키 등록
+
+무료 1,000회/월, 카드 등록 불필요입니다. https://tavily.com 에서 발급받아 `tvly-`로 시작하는 키를 넣습니다.
+
+```bash
+# env.cloud 에 추가 (env.offline 에는 넣지 않습니다 - 인터넷이 없는 모드입니다)
+TAVILY_API_KEY=tvly-...
+WEB_SEARCH_PROVIDER=tavily
+WEB_SEARCH_MAX_RESULTS=3
+```
+
+`WEB_SEARCH_MAX_RESULTS`는 기본 5인데 **3으로 줄이는 것을 권합니다.** 음성으로 읽어주는 기기라 5건이면 답변이 지나치게 길어집니다.
+
+적용 후 로그에서 확인합니다.
+
+```
+[WebSearch] Enabled with provider: tavily
+[WebSearch] Adding 3 search tool(s): fetch_webpage, web_search, webSearch
+```
+
+> `[WebSearch] Adding 2 search tool(s)` 로 나오면 키가 거부된 것입니다. `isConfiguredValue()`가 빈 값·placeholder를 걸러내므로 `.env`에 따옴표나 공백이 섞이지 않았는지 확인하세요.
+
+### 10-3. ⚠️ 도구가 셋이면 모델은 엉뚱한 걸 고릅니다
+
+키를 넣어도 끝이 아닙니다. 실제로 "오늘 의정부 날씨"를 물었더니 모델이 `fetch_webpage`를 골랐습니다.
+
+```
+tool: 'fetch_webpage'
+resultPreview: '...Advertisement 현재 -- -- -- 체감 온도 -- H ...'
+```
+
+응답: *"The Weather Channel에 따르면 현재 의정부시의 날씨 정보는 '--'로 표시되어..."*
+
+**날씨 사이트는 숫자를 자바스크립트로 그립니다.** HTML만 긁는 `fetch_webpage`로는 값이 빈 채로 옵니다. 모델은 그 `--`를 그대로 읽어줬습니다.
+
+시스템 프롬프트로 우선순위를 못박으면 해결됩니다. `SYSTEM_PROMPT` 끝에 덧붙입니다.
+
+```
+날씨, 뉴스, 환율, 스포츠 결과처럼 최신 정보가 필요한 질문에는
+반드시 webSearch 도구를 먼저 사용하세요.
+webSearch 가 실패하거나 결과가 부실하면 web_search 도구로 다시 시도하세요.
+fetch_webpage 는 사용자가 특정 URL 을 직접 알려준 경우에만 사용하세요.
+날씨 사이트는 숫자를 자바스크립트로 표시하기 때문에
+fetch_webpage 로 읽으면 값이 비어 있습니다.
+검색 결과의 온도가 화씨(F) 로 되어 있으면 반드시 섭씨(C) 로 환산해서 답하세요.
+검색 결과에 값이 없으면 그대로 읽지 말고 다른 검색어로 다시 시도하세요.
+```
+
+**화씨 환산이 왜 필요한가**: Tavily가 영어권 소스를 물어오면 `expect a temperature of 81°F` 같은 요약이 옵니다. 그대로 읽으면 "화씨 81도"라고 말하는 기기가 됩니다.
+
+적용 후 결과:
+
+```
+tool: 'webSearch'
+'Summary: Today in Uijeongbu, expect a temperature of 81°F with no precipitation.
+ Winds will come from the southeast at 3 m/s. Humidity is high at 85%.'
+
+→ "오늘 의정부 날씨는 섭씨 27도이며 비 소식은 없고 남동풍이 초속 3m로
+   불겠습니다. 습도는 85%로 다소 높을 예정입니다."
+```
+
+### 10-4. 무료 한도를 넘기면
+
+Tavily 1,000회를 다 써도 `web_search`(DuckDuckGo)가 남아 있어 검색이 완전히 죽지는 않습니다. 프롬프트에 폴백 지시를 넣어둔 이유입니다.
+
+---
+
 ## 자주 막히는 지점 정리
 
 | 증상 | 원인 | 해결 |
@@ -2203,6 +2293,10 @@ Pi 5가 아이들에서 4~5W를 쓰는 것을 감안하면 정직한 수치입�
 | 화면이 절대 안 어두워짐 | 배터리·와이파이 갱신을 활동으로 셈 | `PASSIVE_KEYS` 로 주기적 갱신 제외 (9-5) |
 | 오프라인 첫 질문이 10~20초 | 데몬만 떴고 모델은 미적재 | 전환 시 백그라운드 워밍업 + `OLLAMA_KEEP_ALIVE=-1` (9-6) |
 | 인터넷 없는 곳에서 부팅하면 LLM 없음 | ollama disable + 모드 상태가 이미 offline | 감시 루프에 자가 치유 조건 추가 (9-6) |
+| 검색을 안 하고 "웹사이트에서 확인하세요" | 검색 도구 미등록 | chatbot.log 에서 `Adding N search tool(s)` 확인 (10-2) |
+| 날씨를 물으면 값이 `--` 로 나옴 | 모델이 fetch_webpage 를 고름 | 시스템 프롬프트로 webSearch 우선 지시 (10-3) |
+| 기온을 화씨로 말함 | 영어권 검색 소스 | 프롬프트에 섭씨 환산 지시 추가 (10-3) |
+| chatbot 로그가 journalctl 에 없음 | 파일로 출력됨 | `tail -f ~/whisplay-ai-chatbot/chatbot.log` (5-10) |
 
 ---
 
