@@ -47,11 +47,21 @@ def loop():
                 latest = {"objects": [], "error": f"daemon: {e}", "ts": time.time()}
             time.sleep(5)
     last = 0
+    last_kick = 0
     while True:
         try:
             m = os.path.getmtime(FRAME)
             if m == last:
-                time.sleep(0.05); continue
+                now = time.time()
+                # 프레임이 5초 넘게 멈춰 있으면 스트림을 다시 요청 (데몬 재시작 대응)
+                if now - m > 5 and now - last_kick > 10:
+                    last_kick = now
+                    try:
+                        daemon_request("start_stream")
+                    except Exception:
+                        pass
+                time.sleep(0.2)
+                continue
             last = m
             t_open = time.time()
             img = Image.open(FRAME)

@@ -1,0 +1,12 @@
+[Unit]
+Description=Whisplay cloud/offline auto switcher
+After=network.target chatbot.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/whisplay-mode.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
