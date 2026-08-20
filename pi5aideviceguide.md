@@ -1235,6 +1235,535 @@ SYSTEM_PROMPT=너는 카메라가 달린 한국어 AI 비서다. 사용자가 �
 
 ---
 
+## 5단계 실전 기록 — 오프라인 구성 검증 완료
+
+클라우드 프로파일을 보존한 채 오프라인 프로파일을 따로 만들어 전환하는 방식입니다.
+
+| 기능 | 클라우드 | 오프라인 |
+|---|---|---|
+| 음성인식 | OpenRouter Whisper | faster-whisper `small` |
+| 대화 | OpenRouter Gemini | Ollama `qwen3:1.7b` |
+| 음성합성 | Supertonic | 동일 (원래 로컬) |
+| 시야 | 클라우드 비전 + Coral | Coral만 |
+
+### 5-1. faster-whisper
+
+챗봇이 `python/speech-service/faster-whisper-host.py` 를 **시스템 python3** 로 띄워 8803 포트로 통신합니다. venv가 아니라 시스템 파이썬에 설치해야 합니다.
+
+```bash
+pip3 install --break-system-packages "numpy<2" flask faster-whisper
+python3 -c "import simplejpeg; from picamera2 import Picamera2; print('picamera2 OK')"
+```
+
+> `numpy<2` 를 명시적으로 함께 지정하세요. 빠뜨리면 의존성이 numpy 2.x를 끌어와 picamera2가 다시 깨집니다.
+
+**튜닝** — 기본 설정은 느립니다. `faster-whisper-host.py` 에서 두 곳을 고치세요.
+
+```python
+cpu_threads=4          # 기본 3 → Pi 5는 코어 4개
+...
+segments, info = model.transcribe(
+    audio_path,
+    language=language,
+    vad_filter=True,
+    beam_size=1        # 추가: 기본 5 → 2~3배 빨라짐
+)
+```
+
+**실측 (5초 한국어 발화, Pi 5)**
+
+| 모델 | 인식 시간 | 결과 |
+|---|---|---|
+| `base` | 20~30초 | 부정확 (`'아, 아, 능, 능'`) |
+| `small` | **5.7초** | 정확 (`'아.. 안녕.. 안녕..'`) |
+
+한국어는 `small` 이 최소 사양입니다. `base` 는 느리기까지 해서 쓸 이유가 없습니다.
+
+> 무음 구간에서 `다음 영상에서 만나요!` 같은 문장이 나오면 Whisper 환각입니다. `vad_filter=True` 가 크게 줄여줍니다.
+
+### 5-2. Ollama 설치 — 공식 스크립트가 실패합니다
+
+`curl -fsSL https://ollama.com/install.sh | sh` 는 **404로 실패**합니다. 배포 파일이 `.tgz` 에서 `.tar.zst` 로 바뀌었는데 스크립트가 따라가지 못하는 상태입니다.
+
+```bash
+sudo apt install -y zstd
+cd /tmp
+gh release download --repo ollama/ollama --pattern 'ollama-linux-arm64.tar.zst'
+sudo tar --zstd -C /usr -xf ollama-linux-arm64.tar.zst
+rm -f ollama-linux-arm64.tar.zst      # 1.5GB
+
+sudo useradd -r -s /bin/false -U -m -d /usr/share/ollama ollama 2>/dev/null
+sudo tee /etc/systemd/system/ollama.service > /dev/null <<'UNIT'
+[Unit]
+Description=Ollama Service
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ollama serve
+User=ollama
+Group=ollama
+Restart=always
+RestartSec=3
+Environment="HOME=/usr/share/ollama"
+Environment="OLLAMA_HOST=127.0.0.1:11434"
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+sudo systemctl daemon-reload && sudo systemctl enable --now ollama
+ollama pull qwen3:1.7b
+```
+
+### 5-3. ⚠️ `think: false` 가 결정적입니다
+
+qwen3는 기본적으로 사고 과정을 생성합니다. 프롬프트에 `/no_think` 를 넣는 것은 **효과가 없고**, API 파라미터로 꺼야 합니다.
+
+| 설정 | 생성 토큰 | 응답 시간 |
+|---|---|---|
+| `/no_think` 지시어만 | 169개 | **21초** |
+| `"think": false` 파라미터 | **18개** | **2.1초** |
+
+같은 8 tok/s인데 체감이 10배 다릅니다. `.env` 에 `ENABLE_THINKING=false` 를 반드시 넣으세요.
+
+**Pi 5 (8GB) 실측**: `qwen3:1.7b` = 약 8 tok/s, 모델 로딩 0.5초(예열 후). 4B 이상은 3~4 tok/s로 대화가 어렵습니다.
+
+### 5-4. ⚠️ 작은 모델의 도구 호출이 죽는 진짜 원인
+
+**증상**: 오프라인 모드에서 "지금 뭐가 보여?" 라고 물으면 도구를 부르지 않고 **질문을 그대로 되뇝니다.** 로그에는 `functionCalls: []`.
+
+원인을 찾는 데 오래 걸렸습니다. 확인한 사실:
+
+1. 모델은 도구 호출 능력이 있다 — ollama에 직접 요청하면 완벽히 호출
+2. 챗봇도 도구를 정상 전달한다 — `tools:` 를 넣어 비스트리밍으로 보냄
+3. `.env` 설정도 정상
+
+진범은 `dist/config/llm-config.js` 였습니다.
+
+```js
+exports.systemPrompt = `${baseSystemPrompt}${speechFriendlyPrompt}${wakeWordConversationToolPrompt}`;
+```
+
+앱이 사용자 프롬프트 **뒤에 영어 지시문 60여 토큰을 덧붙입니다**:
+
+> " Format your replies for spoken text-to-speech. Do not use Markdown formatting that sounds awkward when read aloud, such as tables, code blocks, headings, bullet lists, numbered lists, inline links, footnote markers, or decorative separators. Use natural conversational sentences and plain punctuation instead."
+
+같은 조건에서 A/B 테스트한 결과:
+
+| 시스템 프롬프트 | 도구 호출 |
+|---|---|
+| 우리 프롬프트만 | ✅ `getVision` 호출 |
+| + TTS 지시문 (앱과 동일) | ❌ 호출 없음, 질문을 그대로 되뇜 |
+
+**클라우드 모델은 이 잡음을 무시하지만 1.7B 모델은 못 합니다.** 이건 로컬 LLM 전반에 적용되는 교훈입니다 — 프롬프트에 지시를 많이 넣을수록 작은 모델은 정작 중요한 지시를 놓칩니다.
+
+**해결**: 끌 수 있게 패치합니다 (`dist/config/llm-config.js` 와 `src/config/llm-config.ts` 양쪽).
+
+```js
+const speechFriendlyPrompt = (process.env.DISABLE_SPEECH_PROMPT || "").toLowerCase() === "true"
+    ? "" : " Format your replies for spoken text-to-speech. ...";
+```
+
+오프라인 프로파일에만 `DISABLE_SPEECH_PROMPT=true` 를 넣습니다. 클라우드 모드에서는 원래 목적(TTS 친화 출력)이 유효하니 그대로 둡니다.
+
+### 5-5. 작은 모델을 위한 전용 도구 — `getVision`
+
+`runCommand` 는 설명이 길고("allowlisted", "Break complex tasks into...") 인자가 필요해서 작은 모델이 회피합니다. **인자 없는 전용 도구**를 만들어 주는 편이 훨씬 안정적입니다.
+
+`dist/config/llm-tools.js` 의 `addHardnessCommandTools(pluginTools);` 바로 뒤에 추가:
+
+```js
+if ((process.env.CORAL_VISION_TOOL || "").toLowerCase() === "true") {
+    const __http = require("http");
+    pluginTools.push({
+        type: "function",
+        function: {
+            name: "getVision",
+            description: "카메라로 지금 눈앞에 보이는 사물 목록을 가져온다.",
+            parameters: { type: "object", properties: {} },
+        },
+        func: async () => new Promise((resolve) => {
+            const req = __http.get("http://127.0.0.1:8890/latest", (res) => {
+                let b = "";
+                res.on("data", (d) => (b += d));
+                res.on("end", () => {
+                    try {
+                        const j = JSON.parse(b);
+                        const names = (j.objects || []).map((o) => o.label);
+                        resolve(names.length ? "보이는 사물: " + names.join(", ")
+                                             : "보이는 사물이 없습니다.");
+                    } catch (e) { resolve("비전 서비스 응답 해석 실패"); }
+                });
+            });
+            req.on("error", () => resolve("비전 서비스에 연결할 수 없습니다."));
+            req.setTimeout(3000, () => { req.destroy(); resolve("응답 시간 초과"); });
+        }),
+    });
+    console.log("[LLM-Tools] Added getVision (Coral) tool");
+}
+```
+
+오프라인 프로파일에서는 `CORAL_VISION_TOOL=true`, `HARDNESS_COMMAND_TOOL_ENABLED=false`, `HARDNESS_SKILL_TOOL_ENABLED=false` 로 **도구 개수를 5개까지 줄입니다.** 작은 모델일수록 도구가 적어야 정확히 고릅니다.
+
+### 5-6. Coral 비전 서비스의 스트림 재요청
+
+`coral_vision.py` 가 `start_stream` 을 시작할 때 한 번만 요청하면, **챗봇 재시작 시 카메라 데몬도 재시작되면서 스트림이 끊깁니다.** 그러면 `web_live.jpg` 가 멈추고 Coral은 낡은 사진만 반복 분석합니다(증상: 계속 "보이는 사물이 없습니다").
+
+프레임이 멈추면 자동으로 다시 요청하도록 합니다.
+
+```python
+    last = 0
+    last_kick = 0
+    while True:
+        m = os.path.getmtime(FRAME)
+        if m == last:
+            now = time.time()
+            if now - m > 5 and now - last_kick > 10:
+                last_kick = now
+                try: daemon_request("start_stream")
+                except Exception: pass
+            time.sleep(0.2)
+            continue
+        last = m
+```
+
+### 5-7. 프로파일 전환
+
+```bash
+cp ~/whisplay-ai-chatbot/.env ~/env.cloud     # 현재(클라우드) 저장
+# env.offline 은 위 설정들을 반영해 별도 작성
+
+cat > ~/switch-mode.sh <<'EOF'
+#!/bin/bash
+case "$1" in
+  cloud)   cp ~/env.cloud   ~/whisplay-ai-chatbot/.env ;;
+  offline) cp ~/env.offline ~/whisplay-ai-chatbot/.env ;;
+  *) echo "사용법: $0 cloud|offline"; exit 1 ;;
+esac
+sudo systemctl restart chatbot
+EOF
+chmod +x ~/switch-mode.sh
+```
+
+### 5-8. 연결 상태에 따른 자동 모드 전환
+
+휴대용 기기라면 SSH 없이도 전환돼야 합니다. **인터넷 접속 여부를 감지해 프로파일을 자동 교체**하는 서비스를 둡니다.
+
+```bash
+sudo tee /usr/local/bin/whisplay-mode.sh > /dev/null <<'EOF'
+#!/bin/bash
+TARGET=/home/pi/whisplay-ai-chatbot/.env
+STATE=/var/lib/whisplay-mode
+NEED=2          # 연속 2회 같은 상태여야 전환 (깜빡임 방지)
+
+streak=0; last=""
+while true; do
+  if curl -s --max-time 5 -o /dev/null https://openrouter.ai/api/v1/models; then
+    want=cloud
+  else
+    want=offline
+  fi
+  if [ "$want" = "$last" ]; then streak=$((streak+1)); else streak=1; last="$want"; fi
+  now=$(cat "$STATE" 2>/dev/null || echo unknown)
+  if [ "$streak" -ge "$NEED" ] && [ "$want" != "$now" ]; then
+    cp "/home/pi/env.$want" "$TARGET"
+    echo "$want" > "$STATE"
+    logger -t whisplay-mode "switched to $want"
+    systemctl restart chatbot
+  fi
+  sleep 60
+done
+EOF
+sudo chmod +x /usr/local/bin/whisplay-mode.sh
+```
+
+systemd 서비스로 등록 (root로 실행해야 `systemctl restart` 가 됩니다).
+
+```bash
+sudo tee /etc/systemd/system/whisplay-mode.service > /dev/null <<'EOF'
+[Unit]
+Description=Whisplay cloud/offline auto switcher
+After=network.target chatbot.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/whisplay-mode.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now whisplay-mode
+```
+
+**실측 전환 시간**
+
+| 이벤트 | 전환 완료까지 |
+|---|---|
+| Wi-Fi 끊김 → offline | **90초** |
+| Wi-Fi 복구 → cloud | **90초** |
+
+전환 이력은 `journalctl -t whisplay-mode`, 현재 모드는 `cat /var/lib/whisplay-mode` 로 확인합니다.
+
+> **Wi-Fi를 끄면 SSH도 끊기므로** 테스트는 백그라운드 스크립트로 던져놓고 나중에 로그를 읽는 방식으로 하세요. `systemd-run --unit=modetest /tmp/modetest.sh` 를 쓰면 SSH가 끊겨도 계속 실행됩니다.
+
+### 5-9. ⚠️ 오프라인 시야 기능은 포기하는 게 낫습니다
+
+**결론부터**: 오프라인 모드에서 Coral 탐지 결과를 음성으로 답하게 하는 것은, 로컬 소형 모델로는 안정적으로 되지 않습니다.
+
+시도한 것과 결과:
+
+| 시도 | 결과 |
+|---|---|
+| 프롬프트에 도구 이름 명시 | 호출 안 함 |
+| `speechFriendlyPrompt` 제거 | **1회는 호출 성공** |
+| 도구 개수 8개 → 5개로 축소 | 여전히 재호출 안 함 |
+| 대화 기록 1초로 초기화 | 매번 호출하나 결과를 못 씀 |
+| 도구 반환값을 한국어로 변환 | 그대로 읽기만 함 |
+| `qwen3:4b` 로 확대 | 개선 없음 |
+
+마지막 실패 양상이 결정적이었습니다. 모델이 `getVision` 을 호출해 놓고 답변으로 **"getVision을 호출하여 눈앞에 보이는 사물 목록을 확인해보세요"** 라고 사용자에게 되돌려줬습니다. 도구를 부르는 것까지는 하지만, **결과를 받아 다시 문장으로 엮는 2단계 추론**이 안 되는 것입니다.
+
+이건 설정으로 넘을 수 있는 벽이 아니라 소형 모델의 능력 한계입니다. 오프라인은 **대화 전용**으로 두고, 시야 기능은 클라우드 모드에서만 쓰는 게 맞습니다.
+
+```bash
+# env.offline
+CORAL_VISION_TOOL=false
+ENABLE_CAMERA=false
+CHAT_HISTORY_RESET_TIME=300
+SYSTEM_PROMPT=너는 한국어 AI 비서다. 답변은 2문장 이내로 짧고 자연스럽게 한다. 카메라로 보이는 것에 대해 물으면 '오프라인 모드에서는 눈이 안 보여요. 인터넷에 연결되면 다시 볼 수 있어요' 라고 답한다.
+```
+
+> 그래도 오프라인 모드 자체는 충분히 쓸모 있습니다. 인터넷 없이 **음성인식 5.7초 + 대화 8 tok/s + 한국어 음성합성**이 전부 로컬에서 돕니다. 요금이 안 나가고 음성이 외부로 나가지 않으므로, 프라이버시가 걸리는 환경에서는 이쪽이 정답입니다.
+
+### 5-10. 로그 위치 주의
+
+챗봇을 systemd로 돌리면 **journalctl에는 시작 메시지만** 남습니다. 실제 로그는 파일로 갑니다.
+
+```bash
+tail -f ~/whisplay-ai-chatbot/chatbot.log
+```
+
+도구 등록 여부는 여기서 `[LLM-Tools] Loaded N tool(s)`, `Vision tools added:`, `[HardnessCommand]` 줄로 확인합니다.
+
+### 5-9. 누적 파일 자동 정리
+
+TTS wav와 촬영 사진이 계속 쌓입니다(하루 100회 사용 시 약 100MB). 즉시 삭제는 사용 중인 파일을 건드릴 위험이 있으니 **경과 시간 기준**으로 정리합니다.
+
+```bash
+sudo tee /etc/tmpfiles.d/whisplay-cleanup.conf > /dev/null <<'EOF'
+e  /home/pi/whisplay-ai-chatbot/data/tts          -    -   -   3d
+e  /home/pi/whisplay-ai-chatbot/data/recordings   -    -   -   3d
+e  /home/pi/whisplay-ai-chatbot/data/asr          -    -   -   3d
+e  /home/pi/whisplay-ai-chatbot/data/camera       -    -   -   7d
+EOF
+sudo systemd-tmpfiles --clean /etc/tmpfiles.d/whisplay-cleanup.conf
+```
+
+`systemd-tmpfiles-clean.timer` 가 매일 자동 실행합니다. `chat_history` 와 `camera_feed` 는 제외하세요(대화 맥락과 실시간 프레임).
+
+> `CLEAN_DATA_FOLDER_ON_START=true` 옵션은 권하지 않습니다. 시작할 때마다 전부 지워서 직전 사진과 대화 맥락까지 날립니다.
+
+---
+
+## 6~7단계 실전 기록 — Coral USB 검증 완료
+
+Raspberry Pi OS **Bookworm / Python 3.11 / Coral USB Accelerator** 조합으로 실제 동작을 확인한 절차입니다. 위 6단계의 일반 안내보다 이쪽이 정확합니다.
+
+### 전원 주의
+
+Coral은 순간 전류가 큽니다. **셋업과 첫 테스트는 반드시 27W 벽 어댑터**로 하세요. 18650 UPS 모듈(X1200 등)의 "5V 5A"는 보드 정격이지 배터리가 그만큼 낸다는 뜻이 아니라, 추론 중 전압 강하로 리부팅이 납니다. UPS를 쓸 때는 **Pi 본체가 아니라 UPS의 USB-C 입력**에 어댑터를 연결해야 배터리도 충전됩니다.
+
+### 6-1. 버전이 맞는 3종 세트
+
+서로 짝이 맞아야 합니다. `pycoral 2.0.3TF2.17.1` 기준:
+
+| 구성 요소 | 저장소 / 태그 | 파일 |
+|---|---|---|
+| libedgetpu | `feranick/libedgetpu` `16.0TF2.17.1-1` | `libedgetpu1-std_16.0tf2.17.1-1.bookworm_arm64.deb` |
+| tflite_runtime | `feranick/TFlite-builds` `v2.17.1` | `tflite_runtime-2.17.1-cp311-cp311-linux_aarch64.whl` |
+| pycoral | `feranick/pycoral` `2.0.3TF2.17.1` | `pycoral-2.0.3-cp311-cp311-linux_aarch64.whl` |
+
+`gh` 가 인증돼 있으면 자산 목록 확인과 다운로드가 편합니다.
+
+```bash
+gh release view 16.0TF2.17.1-1 --repo feranick/libedgetpu --json assets --jq '.assets[].name'
+
+mkdir -p ~/coral && cd ~/coral
+gh release download 16.0TF2.17.1-1 --repo feranick/libedgetpu \
+  --pattern 'libedgetpu1-std_16.0tf2.17.1-1.bookworm_arm64.deb'
+gh release download v2.17.1 --repo feranick/TFlite-builds \
+  --pattern 'tflite_runtime-2.17.1-cp311-cp311-linux_aarch64.whl'
+gh release download 2.0.3TF2.17.1 --repo feranick/pycoral \
+  --pattern 'pycoral-2.0.3-cp311-cp311-linux_aarch64.whl'
+```
+
+> `cp311` 은 Python 3.11 전용입니다. `python3 --version` 과 반드시 일치시키세요.
+
+### 6-2. 설치
+
+Coral을 **뽑아둔 상태**에서 런타임부터 설치합니다.
+
+```bash
+cd ~/coral
+sudo dpkg -i libedgetpu1-std_16.0tf2.17.1-1.bookworm_arm64.deb
+sudo apt-get -f install -y
+sudo usermod -aG plugdev $USER          # 재로그인 필요
+```
+
+`std` 를 쓰세요. `max` 는 클럭을 올려 발열·전류가 급증합니다.
+
+이제 **파란색 USB 3.0 포트**에 연결:
+
+```bash
+lsusb | grep -iE "global unichip|google"
+# Bus 002 Device 002: ID 1a6e:089a Global Unichip Corp.   ← 초기화 전
+# 첫 추론 후에는 18d1:9302 Google Inc. 로 바뀝니다
+```
+
+Python 바인딩은 챗봇 환경과 분리해 venv에 넣습니다.
+
+```bash
+python3 -m venv ~/coral-env --system-site-packages
+source ~/coral-env/bin/activate
+pip install "numpy<2"
+pip install ~/coral/tflite_runtime-2.17.1-cp311-cp311-linux_aarch64.whl
+pip install ~/coral/pycoral-2.0.3-cp311-cp311-linux_aarch64.whl
+
+python3 -c "from pycoral.utils.edgetpu import list_edge_tpus; print(list_edge_tpus())"
+# [{'type': 'usb', 'path': '/sys/bus/usb/devices/2-1'}]
+```
+
+### 6-3. 추론 속도 검증
+
+```bash
+mkdir -p ~/coral-test && cd ~/coral-test
+git clone https://github.com/google-coral/pycoral.git --depth 1
+cd pycoral
+bash examples/install_requirements.sh classify_image.py
+```
+
+> ⚠️ 이 스크립트의 다운로드가 자주 실패합니다 (`curl: (35) Recv failure`). 빠진 파일은 직접 받으세요.
+> ```bash
+> cd test_data
+> wget --tries=5 --waitretry=2 -O mobilenet_v2_1.0_224_inat_bird_quant_edgetpu.tflite \
+>   https://raw.githubusercontent.com/google-coral/test_data/master/mobilenet_v2_1.0_224_inat_bird_quant_edgetpu.tflite
+> wget --tries=5 --waitretry=2 -O inat_bird_labels.txt \
+>   https://raw.githubusercontent.com/google-coral/test_data/master/inat_bird_labels.txt
+> ```
+
+```bash
+python3 examples/classify_image.py \
+  --model test_data/mobilenet_v2_1.0_224_inat_bird_quant_edgetpu.tflite \
+  --labels test_data/inat_bird_labels.txt \
+  --input test_data/parrot.jpg
+```
+
+**실측 결과**: 첫 추론 15.7ms(모델 로딩 포함), 이후 **4.4ms**. CPU 대비 15배 이상. 50ms를 넘으면 CPU 폴백이니 USB 3.0 포트인지, 모델 파일명이 `_edgetpu.tflite` 로 끝나는지 확인하세요.
+
+---
+
+### 7-1. 아키텍처 — 카메라는 한 프로세스만 열 수 있다
+
+whisplay 카메라 데몬이 이미 카메라를 점유하고 있어서, 비전 서비스가 `picamera2` 를 직접 열면 충돌합니다. **데몬이 뿌리는 프레임 파일을 읽는 구조**로 우회합니다.
+
+```
+camera.py --daemon  (카메라 단독 소유, TCP 127.0.0.1:18765)
+   └─ data/camera_feed/web_live.jpg 를 계속 갱신
+          ▲ 읽기
+   coral_vision.py  (coral-env, Edge TPU 객체탐지)
+          └─ http://127.0.0.1:8890/latest  ← 챗봇이 도구로 조회
+```
+
+### 7-2. 탐지 모델
+
+```bash
+mkdir -p ~/coral-models && cd ~/coral-models
+wget --tries=5 --waitretry=2 -O ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite \
+  https://raw.githubusercontent.com/google-coral/test_data/master/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite
+wget --tries=5 --waitretry=2 -O coco_labels.txt \
+  https://raw.githubusercontent.com/google-coral/test_data/master/coco_labels.txt
+```
+
+> `coco_labels.txt` 는 **번호 없이 이름만 한 줄씩** 들어 있습니다 (`person`, `bicycle`, ...). `int(line.split()[0])` 로 파싱하면 `ValueError` 가 납니다. 줄 번호를 ID로 쓰거나 두 형식을 모두 처리하세요.
+
+### 7-3. `coral_vision.py`
+
+전체 소스는 저장소의 `patches/coral_vision.py` 참고. 성능상 중요한 두 가지:
+
+```python
+img = Image.open(FRAME)
+img.draft("RGB", (640, 480))     # JPEG 디코딩 단계에서 축소 — 거의 공짜
+img = img.convert("RGB")
+_, scale = common.set_resized_input(
+    interpreter, img.size,
+    lambda size: img.resize(size, Image.BILINEAR))   # LANCZOS는 느림
+```
+
+**최적화 전후 (1280x960 입력)**
+
+| | 전처리 | 추론 | 합계 |
+|---|---|---|---|
+| LANCZOS, draft 없음 | ~25ms | 11.7ms | **36.4ms** |
+| BILINEAR + draft | **9.0ms** | 11.8ms | **20.8ms** |
+
+추론 자체는 12ms로 동일합니다. 처음에 36ms가 나왔을 때 "TPU가 느리다"고 오해하기 쉬운데, 실제로는 전처리가 병목이었습니다. **반드시 전처리와 추론 시간을 분리해서 측정하세요.**
+
+데몬 연결은 재시도 루프로 감싸야 합니다. 챗봇보다 먼저 뜨면 `start_stream` 이 실패하는데, 그때 스레드가 죽어버리면 systemd도 못 살립니다(HTTP 서버는 살아 있으므로).
+
+### 7-4. systemd 등록
+
+```bash
+sudo tee /etc/systemd/system/coral-vision.service > /dev/null <<'UNIT'
+[Unit]
+Description=Coral Edge TPU Vision Service
+After=network.target chatbot.service
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi
+ExecStart=/home/pi/coral-env/bin/python3 /home/pi/coral_vision.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now coral-vision
+curl -s localhost:8890/latest | python3 -m json.tool
+```
+
+### 7-5. 챗봇 연동 — 두 갈래 시야
+
+Coral과 클라우드 비전은 성격이 다릅니다. 질문 유형에 따라 나누는 게 최선입니다.
+
+| 질문 | 도구 | 응답 | 비용 |
+|---|---|---|---|
+| "앞에 누구 있어?", "몇 명이야?" | Coral 로컬 탐지 | 즉시 | 무료 |
+| "지금 뭐가 보여?", "이거 뭐야?" | showCapturedImage → describeImage | 3~5초 | 유료 |
+
+```bash
+# .env
+HARDNESS_COMMAND_TOOL_ENABLED=true
+HARDNESS_COMMAND_ALLOW_DANGEROUS=false
+HARDNESS_COMMAND_FOREGROUND_TIMEOUT_MS=10000
+
+SYSTEM_PROMPT=너는 카메라와 마이크가 달린 한국어 AI 비서야. 답변은 3문장 이내로 간결하게. [시야 관련 질문 처리법] 1) "앞에 누구 있어", "몇 명이야", "무슨 물건 있어" 처럼 빠른 확인이면 hardness command 도구로 `curl -s localhost:8890/latest` 를 실행해 objects 배열을 읽고 한국어로 답해라. 2) "지금 뭐가 보여", "이거 뭐야", 글자를 읽어달라는 등 자세한 설명이 필요하면 showCapturedImage 로 사진을 찍은 뒤 describeImage 로 해석해라. 절대 "볼 수 없다"고 말하지 마.
+```
+
+**검증 결과**
+
+- "앞에 누구 있어?" → "한 명 있어요" (즉시)
+- "지금 뭐가 보여?" → 얼굴 특징을 상세히 서술 (3~5초)
+
+프롬프트만으로 두 경로가 정확히 갈렸습니다.
+
+---
+
 ## 8단계. 마무리 — 자동 실행 / 안정화 / 확장
 
 ### 부팅 자동 실행
@@ -1261,6 +1790,371 @@ journalctl -u vision -f                  # 비전 서비스 로그
 
 ---
 
+## 8단계 실전 기록 — 배터리 · 메모리
+
+### 8-1. X1200 UPS 배터리 잔량을 화면에 표시하기
+
+챗봇은 **PiSugar 배터리 서비스(TCP 8423)** 를 5초마다 조회합니다. PiSugar가 아닌 UPS를 쓰면 계속 `ECONNREFUSED` 가 뜨고 화면 잔량이 100으로 고정됩니다.
+
+Suptronics/Geekworm **X1200** 은 **MAX17040 계열 연료계를 I2C `0x36`** 에 물려 놓았습니다. `i2cdetect -y 1` 에 `36` 이 보이면 이 방법이 통합니다.
+
+```python
+sw = lambda v: struct.unpack("<H", struct.pack(">H", v))[0]
+v = sw(bus.read_word_data(0x36, 2)) * 1.25 / 1000 / 16   # 전압(V)
+c = sw(bus.read_word_data(0x36, 4)) / 256                # 잔량(%)
+```
+
+> ⚠️ **QuickStart를 먼저 해야 합니다.** 초기화 전에는 잔량이 `0.1%` 같은 엉터리 값으로 나옵니다. MODE 레지스터(`0x06`)에 `0x4000` 을 쓰면 셀 전압을 기준으로 잔량을 재추정합니다.
+> ```python
+> bus.write_word_data(0x36, 0x06, sw(0x4000))
+> ```
+> 실측: QuickStart 전 `3.75V / 0.1%` → 후 `3.81V / 42.4%`
+
+**챗봇 코드를 고칠 필요는 없습니다.** 프로토콜이 아주 단순해서, 8423 포트에서 `get battery` 를 받아 `battery: 68` 로 답하는 서비스만 만들면 됩니다.
+
+```
+클라이언트 → "get battery\n"      서버 → "battery: 68\n"
+클라이언트 → "get battery_v\n"    서버 → "battery_v: 3.935\n"
+```
+
+전체 소스는 저장소의 `patches/battery_service.py` 참고. systemd로 등록할 때 `Before=chatbot.service` 를 넣어 챗봇보다 먼저 뜨게 합니다.
+
+### 8-2. 배터리 데이터 로깅
+
+방전 곡선과 실사용 시간을 알려면 데이터가 필요합니다. 30초마다 전압·잔량·CPU 온도·스로틀 상태를 CSV로 남기는 서비스를 상시 돌립니다(`patches/battery_log.py`).
+
+```bash
+awk -F, 'NR>1 && $3!="" {print $1, $2"V", $3"%", $4"C"}' ~/battery_log.csv | tail -20
+```
+
+`throttled` 가 `0x0` 이 아니면 전원 부족 신호입니다.
+
+### 8-3. 로컬 메모리 — 사용자를 기억하는 비서
+
+`MEMORY_ENABLED=true` 만 켜면 `searchLocalMemory`, `storeLocalMemory` 두 도구가 붙고 대화가 자동 요약·저장됩니다. 그런데 **기본 상태로는 쓸모가 없습니다.**
+
+실제로 저장된 내용:
+
+```
+[Memory] Saved exchange to: 用户不记得自己说过要教什么
+[Memory] Saved exchange to: 用户未告知姓名和打算教授的内容
+```
+
+요약이 **중국어**로 저장되고, 내용도 "사용자가 말하지 않았다"는 부정 서술뿐입니다. 이런 기록이 쌓이면 검색을 오히려 방해합니다.
+
+두 가지 설정으로 해결됩니다.
+
+```bash
+MEMORY_ENABLED=true
+MEMORY_AUTO_SAVE=true
+MEMORY_SESSION_IDLE_SECONDS=300
+
+# ① 요약 언어와 내용을 강제
+MEMORY_SUMMARY_PROMPT_PREFIX=반드시 한국어로만 요약하라. 사용자가 밝힌 사실(이름, 직업, 취향, 계획, 약속 등)을 구체적으로 남기고, 사실이 없으면 빈 문자열을 반환하라. '말하지 않았다' 같은 부정 서술은 절대 기록하지 마라.
+
+# ② 변하지 않는 사실은 검색에 맡기지 말고 고정
+MEMORY_PROFILE_TEXT=사용자는 한국어를 쓰는 과학고등학교 수학 교사다.
+```
+
+적용 후:
+
+```
+[Memory] Saved exchange to: 다음 주에 기하학 수업을 할 예정.
+```
+
+**`MEMORY_PROFILE_TEXT` 의 역할이 큽니다.** 이름·직업처럼 안 변하는 정보는 항상 문맥에 포함되므로 검색 없이 즉시 답합니다. 요약·검색은 그날그날의 대화에만 쓰는 게 안정적입니다.
+
+> 저장된 기억을 꺼내려면 **세션이 한 번 끊겨야** 합니다(`MEMORY_SESSION_IDLE_SECONDS` 경과 또는 재시작). 같은 세션 안에서는 그냥 대화 문맥으로 처리됩니다.
+>
+> 오프라인 모드에는 켜지 마세요. 도구가 2개 늘어나 소형 모델의 도구 선택이 다시 흔들립니다.
+
+### 8-4. 터미널 붙여넣기가 깨질 때
+
+작업이 길어지면 SSH 터미널이 **여러 줄 heredoc 붙여넣기를 중간에 씹습니다.** 파일이 조용히 잘린 채 저장되어, 실행하면 엉뚱한 에러가 납니다(실제로 여러 번 겪었습니다).
+
+증상: 붙여넣은 명령이 화면에서 뒤섞여 보이거나, 스크립트가 시작만 하고 죽음.
+
+대응:
+
+```bash
+# 작성한 쪽에서
+base64 -w0 script.py
+
+# Pi에서 — 한 줄이라 안 깨짐
+echo '<base64문자열>' | base64 -d > ~/script.py
+python3 -c "import ast;ast.parse(open('/home/pi/script.py').read());print('문법 OK')"
+```
+
+긴 스크립트는 처음부터 이 방식으로 전달하는 편이 시간을 아낍니다.
+
+---
+
+## 9단계 실전 기록 — 배터리 최적화와 모드 정리
+
+휴대 사용을 시작하면 바로 부딪히는 벽입니다. 18650 2000mAh 2병렬(약 14.8Wh)로 돌렸더니 **20분 만에 잔량이 70% 줄었다**는 관측에서 출발했는데, 결론부터 말하면 그 숫자의 상당 부분은 **게이지의 거짓말**이었습니다. 최적화보다 측정 신뢰도 확보가 먼저입니다.
+
+### 9-1. ⚠️ 잔량 표시를 먼저 의심하세요
+
+`battery_log.csv`를 25분치 쌓아서 비교하면 판단이 섭니다.
+
+```
+14:36:12,3.561,70      ← 전압 3.561V, 표시 70%
+15:01:12,3.471,31      ← 전압 3.471V, 표시 31%
+전압:  -0.090V / 25분
+표시:  -39%p  / 25분
+```
+
+18650의 3.56V → 3.47V 구간은 방전곡선상 **20% 남짓**입니다. 즉 실제 소모는 25분에 20%(총 2~2.5시간)인데 표시는 39%p가 빠졌습니다. 그리고 전압이 거의 안 움직이는 동안에도 **표시값만 분당 1.55%씩 일정하게** 깎였습니다. 이건 방전이 아니라 칩 내부 모델이 배터리와 안 맞는다는 신호입니다.
+
+원인은 MAX17040의 SOC 레지스터입니다. QuickStart만 하고 RCOMP(배터리 특성 보정값)를 맞추지 않으면 추정치가 실제와 무관하게 흘러갑니다.
+
+> **검산 습관**: 용량(Wh) ÷ 관측된 소모시간 = 소비전력(W)을 계산해 보세요. "14.8Wh를 20분에 70%"는 31W가 나오는데, Pi 5는 카메라·Coral을 다 켜도 8W 안팎입니다. 물리적으로 불가능한 수치가 나오면 기기가 아니라 계기를 고쳐야 합니다.
+
+### 9-2. 전압 기반 게이지로 교체
+
+칩의 SOC 레지스터를 버리고 전압만 읽어 방전곡선 테이블로 변환합니다. `battery_service.py`의 핵심부입니다.
+
+```python
+# 18650 1S 방전곡선 (경부하 기준)
+CURVE = [
+    (4.20, 100), (4.15, 97), (4.10, 94), (4.05, 90), (4.00, 86),
+    (3.95, 81),  (3.90, 75), (3.85, 69), (3.80, 62), (3.75, 55),
+    (3.70, 48),  (3.65, 41), (3.60, 34), (3.55, 27), (3.50, 21),
+    (3.45, 15),  (3.40, 10), (3.35, 6),  (3.30, 3),  (3.20, 1), (3.00, 0),
+]
+
+def volt_to_soc(v):
+    if v >= CURVE[0][0]:  return 100.0
+    if v <= CURVE[-1][0]: return 0.0
+    for i in range(len(CURVE) - 1):
+        v1, s1 = CURVE[i]; v2, s2 = CURVE[i + 1]
+        if v2 <= v <= v1:
+            return s2 + (v - v2) * (s1 - s2) / (v1 - v2)
+    return 0.0
+```
+
+전압 읽기는 VCELL 레지스터(0x02)만 쓰며, **바이트 스왑**이 필요합니다.
+
+```python
+raw = bus.read_word_data(0x36, 0x02)
+raw = ((raw & 0xFF) << 8) | (raw >> 8)
+volt = (raw >> 4) * 0.00125
+```
+
+노이즈 대책이 두 겹 필요합니다. 로그를 보면 3.541V 사이에 3.496V 같은 값이 튀어나옵니다.
+
+- **중앙값 필터**: 최근 9개 샘플의 median → 스파이크 제거
+- **EMA 평활**: `soc = soc*0.85 + s*0.15` → 표시값이 1%씩 떨리지 않음
+
+### 9-3. 충전 중에는 전압을 그대로 믿으면 안 됩니다
+
+충전기를 꽂으면 셀에 전기가 들어가기 전에 **단자 전압부터** 4.1~4.2V로 올라갑니다. 전압 기반 게이지는 이걸 만충으로 읽습니다(실제로 18% → 100%로 튀는 걸 확인했습니다).
+
+X1200은 충전 상태를 I2C로 알려주지 않으므로 추론해야 합니다.
+
+```python
+CHG_OFFSET = 0.12     # 충전 중 단자전압이 셀보다 높은 정도
+EMA_ALPHA  = 0.016    # 느린 기준선, 2초 샘플에서 시정수 약 2분
+
+self.slow += (med - self.slow) * self.EMA_ALPHA
+drift = med - self.slow
+if drift > 0.004 or med >= 4.15:   # 기준선보다 빠르게 오름 = 전류 유입
+    self.charging = True
+elif drift < -0.002:
+    self.charging = False
+
+if self.charging:
+    s = 100.0 if med > 4.13 else volt_to_soc(med - CHG_OFFSET)
+else:
+    s = volt_to_soc(med)
+```
+
+`med >= 4.15` 절대조건이 왜 필요한가: **완충되면 충전기가 CV 단계로 들어가 전압을 4.2V로 고정**합니다. 더 이상 안 오르니 추세 판정만으로는 충전을 못 봅니다. 부하를 받으면서 4.15V 이상을 유지하는 건 외부 전원이 붙어 있을 때뿐이므로 절대값으로 잡습니다.
+
+> 정확한 잔량이 꼭 필요하면 정공법은 쿨롱 카운터(INA219 등 전류 적산)입니다. 이 방식은 어디까지나 추정입니다.
+
+### 9-4. 상시 비전 파이프라인 제거 — 최대 절감 항목
+
+`top`으로 재보면 아무것도 안 하는 대기 상태에서 이렇게 먹고 있었습니다.
+
+```
+카메라 데몬 (1280x960 @5fps)   10.0%
+coral_vision (5fps 추론 루프)   6.0%
+chatbot-ui                      2.0%
+```
+
+CPU 18%를 상시 태우는 것도 문제지만, 더 큰 건 **카메라 센서와 Coral USB가 계속 전원을 먹는다**는 점입니다. 질문할 때만 찍으면 되는 기능입니다.
+
+`coral_vision.py`를 **온디맨드**로 재작성합니다.
+
+- 5fps 루프 삭제, `start_stream` 요청 안 함
+- `/latest` 요청이 올 때 데몬에 `{"cmd":"capture"}`로 **그 순간** 한 장 찍음
+- 2초 캐시(`CACHE_SEC`), `?force`로 우회
+
+측정 결과 응답은 오히려 빨라졌습니다.
+
+```
+{"objects":[{"label":"tv","score":0.72}],"capture_ms":18.1,"prep_ms":13.8,"infer_ms":30.1}
+real 0m0.084s
+```
+
+> **⚠️ 교체 후 반드시 확인**: 서비스만 바꾸면 예전 서비스가 보낸 `start_stream` **참조가 데몬에 남아** 계속 촬영합니다. 실제로 교체 후에도 `web_live.jpg`가 갱신되고 CPU가 9%였습니다. `stop_stream`을 참조 수만큼 보내거나, 간단히 `sudo systemctl restart chatbot`으로 데몬을 새로 띄우세요.
+
+```bash
+# 스트리밍이 멈췄는지 = 두 시각이 같아야 정상
+ls -l --time-style=+%H:%M:%S ~/whisplay-ai-chatbot/data/camera_feed/web_live.jpg
+sleep 10
+ls -l --time-style=+%H:%M:%S ~/whisplay-ai-chatbot/data/camera_feed/web_live.jpg
+```
+
+### 9-5. LCD 백라이트 자동 디밍
+
+대기 상태에서 남은 최대 소비 항목입니다. 기능은 이미 있는데 앱이 막고 있습니다 — `dist/device/display.js`가 화면 갱신마다 `changedValuesObj.brightness = 100`으로 **100%를 강제**합니다.
+
+패치는 JS가 아니라 **파이썬 쪽에** 넣는 게 안전합니다. JS의 상태 diff 로직을 건드리지 않아도 되고, 최종 결정권이 `chatbot-ui.py`에 있기 때문입니다.
+
+```python
+class _BacklightMgr(object):
+    # 이 키들만 들어온 갱신은 "활동"으로 세지 않는다
+    PASSIVE_KEYS = set([
+        "battery_level", "battery_color", "wifi_signal_level", "vpn_connected",
+        "network_connected", "brightness", "transaction_id", "response",
+        "music_progress", "music_duration_ms",
+    ])
+```
+
+**`PASSIVE_KEYS`가 핵심입니다.** 배터리 잔량·와이파이 아이콘은 주기적으로 갱신되는데, 이걸 활동으로 세면 타이머가 계속 리셋되어 화면이 영원히 안 어두워집니다.
+
+소켓 핸들러의 기존 코드를 이렇게 바꿉니다.
+
+```python
+# 변경 전
+if brightness:
+    whisplay.set_backlight(brightness)
+
+# 변경 후
+BACKLIGHT.on_message(content)
+if brightness:
+    BACKLIGHT.on_brightness_request(brightness)
+```
+
+`.env` 설정:
+
+```bash
+LCD_BRIGHTNESS=60          # 활성
+LCD_IDLE_BRIGHTNESS=5      # 대기 (0은 쓰지 마세요, 아래 주의 참고)
+LCD_IDLE_SEC=60
+```
+
+> **주의**: `chatbot-ui.py`의 원래 코드가 `if brightness:`라 **0은 falsy로 취급**되어 완전 소등이 안 됩니다. 5%면 "켜져 있다"는 건 보이면서 전력은 거의 안 씁니다. 굳이 끄려면 그 조건을 `if brightness is not None:`으로 함께 고쳐야 합니다.
+
+버튼을 누르면 상태가 바뀌며 화면 갱신이 오므로 **자동으로 복귀**합니다. 별도 웨이크 처리가 필요 없습니다.
+
+### 9-6. ollama 조건부 기동 — 클라우드 모드에서 RAM 1.8GB 회수
+
+기존 `whisplay-mode.sh`는 `.env` 복사와 chatbot 재시작만 하고 **ollama 수명주기를 관리하지 않았습니다.** 그래서 클라우드 모드에서도 로컬 LLM이 1.8GB를 물고 상주했습니다.
+
+공통 적용 스크립트 `/usr/local/bin/whisplay-apply-mode.sh`로 분리하고, 자동 감시기와 수동 전환기가 둘 다 이걸 호출하게 합니다.
+
+**오프라인 전환 시 — 순서가 중요합니다.**
+
+```bash
+systemctl start ollama
+# /api/tags 로 데몬 기동 확인 (최대 60초)
+# → .env 교체 → chatbot 재시작
+```
+
+ollama가 준비되기 전에 chatbot이 올라오면 첫 질문이 연결 실패로 끝납니다.
+
+**그런데 `/api/tags`는 데몬만 확인합니다.** 모델 가중치는 아직 RAM에 없어서 첫 질문에서 10~20초를 더 기다립니다. chatbot이 재시작하는 동안 백그라운드로 미리 적재하면 이 지연이 사라집니다.
+
+```bash
+MODEL="$(sed -n 's/^OLLAMA_MODEL=//p' "$SRC" | tr -d "\"'" | head -1)"
+( curl -s --max-time 180 http://127.0.0.1:11434/api/generate \
+    -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$MODEL\",\"prompt\":\"hi\",\"stream\":false,\"options\":{\"num_predict\":1}}" \
+    -o /dev/null ) &
+```
+
+여기에 ollama 기본값 문제가 하나 더 있습니다. `keep_alive` 기본이 **5분**이라 잠깐 안 쓰면 모델이 내려가고 다음 질문이 다시 느려집니다. 어차피 오프라인 모드에서만 뜨므로 상주시킵니다.
+
+```bash
+sudo mkdir -p /etc/systemd/system/ollama.service.d
+printf '[Service]\nEnvironment=OLLAMA_KEEP_ALIVE=-1\n' | sudo tee /etc/systemd/system/ollama.service.d/keepalive.conf
+sudo systemctl daemon-reload
+sudo systemctl disable ollama      # 부팅 자동 기동 해제
+```
+
+**클라우드 복귀 시**는 반대 순서 — `.env` 교체 → chatbot 재시작 → `systemctl stop ollama`.
+
+**자가 치유가 필요한 이유**: `ollama`를 disable 하면 "인터넷 없는 곳에서 부팅 → 오프라인 모드인데 LLM이 없음"이 생깁니다. 감시 루프에 이 조건을 넣습니다.
+
+```bash
+need_apply=0
+[ "$want" != "$now" ] && need_apply=1
+# 오프라인인데 ollama가 죽어 있으면 (부팅 직후 포함) 다시 세운다
+if [ "$want" = offline ] && ! systemctl is-active --quiet ollama; then
+  need_apply=1
+fi
+```
+
+수동 전환기는 자동 감시기와 싸우지 않도록 **감시기를 멈추고 고정**하게 했습니다.
+
+```bash
+./switch-mode.sh offline   # 감시기 정지 + 오프라인 고정
+./switch-mode.sh cloud     # 감시기 정지 + 클라우드 고정
+./switch-mode.sh auto      # 자동 전환 재개
+./switch-mode.sh           # 현재 모드/감시기 상태 확인
+```
+
+검증 로그:
+
+```
+[whisplay-mode] ollama 기동 중...
+[whisplay-mode] ollama 준비 완료 (2초)
+[whisplay-mode] 모델 사전 적재 시작: qwen3:1.7b
+[whisplay-mode] offline 모드로 전환됨
+[whisplay-mode] 모델 적재 완료: qwen3:1.7b      ← 5초
+
+$ ollama ps
+NAME          SIZE      PROCESSOR    UNTIL
+qwen3:1.7b    1.9 GB    100% CPU     Forever
+```
+
+### 9-7. 효과가 없어서 하지 않은 것
+
+**CPU 거버너 변경.** `powersave`로 바꾸려다 확인해 보니 Pi 5는 **최소 클럭이 이미 1.5GHz**(최대 2.4GHz)입니다. 아이들에서 이미 바닥이라 대기 소비는 그대로고, 대화 처리 중 순간 부스트만 막는 정도입니다.
+
+```bash
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor   # ondemand
+vcgencmd measure_clock arm                                   # 1500012800
+```
+
+다른 SBC 가이드를 그대로 따라 하지 말고 **자기 보드의 실제 클럭 범위를 먼저 확인**하세요.
+
+### 9-8. 정리
+
+| 항목 | 조치 | 효과 |
+|---|---|---|
+| 상시 비전 파이프라인 | 카메라 스트리밍 중단 + Coral 온디맨드 | CPU 상시 16% 제거, 센서·TPU 상시 전력 제거 |
+| LCD 백라이트 | 60% + 60초 후 5% 자동 디밍 | 대기 중 최대 항목 절감 |
+| ollama 상주 | 클라우드 모드에서 미기동 | RAM 1.8GB + 상시 전력 회수 |
+| Bluetooth | `systemctl disable --now bluetooth` | 소폭 |
+| 잔량 게이지 | 전압 기반 + 충전 감지로 교체 | (절전 아님) 측정 신뢰도 확보 |
+| CPU 거버너 | 변경 안 함 | Pi 5는 아이들이 이미 최소 클럭 |
+
+효과 검증은 `battery_log.csv`의 **전압 기울기**로 하세요. 표시 %가 아니라 전압입니다.
+
+```bash
+sudo systemctl enable --now battery-log
+# 어댑터 빼고 평소처럼 사용
+head -1 /home/pi/battery_log.csv; tail -40 /home/pi/battery_log.csv
+```
+
+최적화 전 기준선은 **0.090V / 25분**이었습니다.
+
+---
+
 ## 자주 막히는 지점 정리
 
 | 증상 | 원인 | 해결 |
@@ -1281,6 +2175,12 @@ journalctl -u vision -f                  # 비전 서비스 로그
 | 로컬 LLM이 너무 느림 | 모델이 큼 / thermal throttle | 1.7B 이하 모델, `ENABLE_THINKING=false`, 쿨러 확인 |
 | 한국어 TTS가 어색함 | Piper 한국어 공식 미지원 | TTS만 클라우드(gemini/openai) 사용 권장 |
 | 첫 응답이 매우 느림 | 모델 로딩 | 서비스를 상시 구동 상태로 유지(systemd) |
+| 잔량 %가 전압과 따로 논다 | MAX17040 SOC 레지스터 미보정 | 전압 기반 게이지로 교체 (9-1, 9-2) |
+| 충전 중 잔량이 100%로 튐 | 충전기가 단자전압을 먼저 올림 | 추세+절대값으로 충전 감지 후 0.12V 보정 (9-3) |
+| 비전 서비스를 껐는데 CPU가 그대로 | 데몬에 `start_stream` 참조가 남음 | `sudo systemctl restart chatbot` 으로 데몬 재기동 (9-4) |
+| 화면이 절대 안 어두워짐 | 배터리·와이파이 갱신을 활동으로 셈 | `PASSIVE_KEYS` 로 주기적 갱신 제외 (9-5) |
+| 오프라인 첫 질문이 10~20초 | 데몬만 떴고 모델은 미적재 | 전환 시 백그라운드 워밍업 + `OLLAMA_KEEP_ALIVE=-1` (9-6) |
+| 인터넷 없는 곳에서 부팅하면 LLM 없음 | ollama disable + 모드 상태가 이미 offline | 감시 루프에 자가 치유 조건 추가 (9-6) |
 
 ---
 
